@@ -188,10 +188,11 @@ search config query = do
               return (0, 0)
             else do
               let range = high - low
-              if range <= 1000
+              let chunkSize = 1000
+              if range <= chunkSize
                 then return (low, high)
                 else do
-                  let newStart = low + 1000
+                  let newStart = low + chunkSize
                   let halfWay = newStart + ((high - newStart) `div` 2)
 
                   atomicModifyIORef' itemsInQueue (\x -> (x + 2, ()))
