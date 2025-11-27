@@ -9,6 +9,7 @@
 {-# OPTIONS_GHC -Wno-unused-imports #-}
 {-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
 {-# HLINT ignore "Redundant bracket" #-}
+{-# HLINT ignore "Use when" #-}
 
 module IBAN (
 
@@ -147,10 +148,8 @@ search config query = do
   enqueue queue (lowerBound, upperBound - 1) -- enqueue the initial tuple with lowerbound and upperbound. Threads can take this out and put parts back in. Upperbound minus 1 because its exclusive
 
   forkThreads threads (worker resultMVar queue itemsInQueue)
-  
-  result <- readMVar resultMVar
 
-  return (result)
+  readMVar resultMVar
 
   where
     lowerBound = cfgLower config
@@ -171,34 +170,34 @@ search config query = do
                 then return ()
                 else do
                   handleRange (startRange, endRange)
+                  remainingItems <- atomicModifyIORef' itemsInQueue (\x -> (x - 1, x - 1))
+                  if remainingItems == 0
+                    then enqueue queue (0, 0) --if there are 0 items left in the queue we know the entire range has been analyzed and we return 0,0 to signal the thread is allowed to stop working
+                    else return ()
+
                   loop
 
         getRange :: IO (Int, Int)
         getRange = do
-          items <- readIORef itemsInQueue
-          if items == 0
-            then return (0, 0) --if there are 0 items left in the queue we know the entire range has been analyzed and we return 0,0 to signal the thread is allowed to stop working
+          (low, high) <- dequeue queue
+
+          if (low, high) == (0, 0)
+            then do
+              enqueue queue (0, 0) -- put it back in the queue so other threads can also stop. This is to prevent a deadlock where other threads are waiting to dequeue something.
+              return (0, 0)
             else do
-              (low, high) <- dequeue queue
-              atomicModifyIORef' itemsInQueue (\x -> (x - 1, ()))
-
-              if (low, high) == (0, 0)
-                then do
-                  enqueue queue (0, 0) -- put it back in the queue so other threads can also stop. This is to prevent a deadlock where other threads are waiting to dequeue something.
-                  return (0, 0)
+              let range = high - low
+              if range <= 200000
+                then return (low, high)
                 else do
-                  let range = high - low
-                  if range <= 100000
-                    then return (low, high)
-                    else do
-                      let newStart = low + 100000
-                      let halfWay = newStart + (range `div` 2)
+                  let newStart = low + 200000
+                  let halfWay = newStart + ((high - newStart) `div` 2)
 
-                      atomicModifyIORef' itemsInQueue (\x -> (x + 2, ()))
-                      enqueue queue (newStart, halfWay)
-                      enqueue queue (halfWay + 1, high)
+                  atomicModifyIORef' itemsInQueue (\x -> (x + 2, ()))
+                  enqueue queue (newStart, halfWay)
+                  enqueue queue (halfWay + 1, high)
 
-                      return (low, newStart - 1)
+                  return (low, newStart - 1)
 
         handleRange :: (Int, Int) -> IO ()
         handleRange (startRange, endRange) = do
@@ -207,17 +206,36 @@ search config query = do
 
         loopOverArray :: [Int] -> IO ()
         loopOverArray [] = do return ()
-        loopOverArray (x : xs)
-          | mtest m x = if checkHash query (show x) then do updateResult x else loopOverArray xs --if the number passes the m test, we check if the hash is the same as the hash we are looking for. If this is the case we can call the updateResult function, which will update the resultMVar and start a domino-effect terminating all threads. If the hashes dont match we continue looking.
-          | otherwise = loopOverArray xs --if the number doesnt pass the m test we continue looking
+        loopOverArray (x : xs) = do
+          stop <- if x `mod` 1000 == 0
+                    then do
+                      currentStates <- readMVar resultMVar
+                      case currentStates of
+                        Just _ -> return True -- if the resultMVar is anything except Nothing the answer has been found by another thread and we can terminate the search process. This is the early stopping the excercise wanted
+                        Nothing -> return False
+                    else return False
+
+          if stop
+            then return ()
+            else if mtest m x && checkHash query (show x) --if the number passes the m test, we check if the hash is the same as the hash we are looking for. If this is the case we can call the updateResult function, which will update the resultMVar and start a domino-effect terminating all threads. If the hashes dont match we continue looking.
+                    then updateResult x 
+                    else loopOverArray xs
+
+          -- This was what it was before the early stopping INSIDE the loop function:
+          -- loopOverArray :: [Int] -> IO ()
+          -- loopOverArray [] 
+          --    | mtest m x = if checkHash query (show x) then do updateResult x else loopOverArray xs --if the number passes the m test, we check if the hash is the same as the hash we are looking for. If this is the case we can call the updateResult function, which will update the resultMVar and start a domino-effect terminating all threads. If the hashes dont match we continue looking.
+          --    | otherwise = loopOverArray xs --if the number doesnt pass the m test we continue looking
 
         updateResult :: Int -> IO ()
         updateResult number = do
           _ <- takeMVar resultMVar -- we basically swap the "Nothing" inside the MVar for the actual number we found. This also immediately acts as a way to tell all threads the answer has been found
           putMVar resultMVar (Just number)
 
+          enqueue queue (0, 0)
+
 --data, types, newQueue and enqueue like in the lecture slides
-data Queue a = 
+data Queue a =
   Queue (MVar (List a))
         (MVar (List a))
 
