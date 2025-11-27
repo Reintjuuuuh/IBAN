@@ -144,10 +144,11 @@ search config query = do
   resultMVar <- newMVar Nothing --initialize the resultMVar as Nothing. If a thread finds an answer it will update the MVar to the number. This way we can just return the resultMVar without having to update it to Nothing if the queue is exhausted.
   queue <- newQueue
   itemsInQueue <- newIORef 1 --start with 1 item because we enqueue the lowerbound and upperbound ourselves
+  stopFlag <- newIORef False
 
   enqueue queue (lowerBound, upperBound - 1) -- enqueue the initial tuple with lowerbound and upperbound. Threads can take this out and put parts back in. Upperbound minus 1 because its exclusive
 
-  forkThreads threads (worker resultMVar queue itemsInQueue)
+  forkThreads threads (worker resultMVar queue itemsInQueue stopFlag)
 
   readMVar resultMVar
 
@@ -157,8 +158,8 @@ search config query = do
     m = cfgModulus config
     threads = cfgThreads config
 
-    worker :: MVar (Maybe Int) -> Queue (Int, Int) -> IORef Int -> Int -> IO ()
-    worker resultMVar queue itemsInQueue _ = loop --index of the worker doesnt matter
+    worker :: MVar (Maybe Int) -> Queue (Int, Int) -> IORef Int -> IORef Bool -> Int -> IO ()
+    worker resultMVar queue itemsInQueue stopFlag _ = loop --index of the worker doesnt matter
       where
         loop = do
           currentStates <- readMVar resultMVar
@@ -187,10 +188,10 @@ search config query = do
               return (0, 0)
             else do
               let range = high - low
-              if range <= 200000
+              if range <= 1000
                 then return (low, high)
                 else do
-                  let newStart = low + 200000
+                  let newStart = low + 1000
                   let halfWay = newStart + ((high - newStart) `div` 2)
 
                   atomicModifyIORef' itemsInQueue (\x -> (x + 2, ()))
@@ -207,13 +208,14 @@ search config query = do
         loopOverArray :: [Int] -> IO ()
         loopOverArray [] = do return ()
         loopOverArray (x : xs) = do
-          stop <- if x `mod` 1000 == 0
-                    then do
-                      currentStates <- readMVar resultMVar
-                      case currentStates of
-                        Just _ -> return True -- if the resultMVar is anything except Nothing the answer has been found by another thread and we can terminate the search process. This is the early stopping the excercise wanted
-                        Nothing -> return False
-                    else return False
+          stop <- readIORef stopFlag --this is better and quicker than what i had before (see below), because it doesnt block with an ioref, so everything is much quicker
+          --stop <- if x `mod` 1000 == 0
+            --        then do
+              --        currentStates <- readMVar resultMVar
+                --      case currentStates of
+                  --      Just _ -> return True -- if the resultMVar is anything except Nothing the answer has been found by another thread and we can terminate the search process. This is the early stopping the excercise wanted
+                    --    Nothing -> return False
+                    --else return False
 
           if stop
             then return ()
@@ -232,6 +234,7 @@ search config query = do
           _ <- takeMVar resultMVar -- we basically swap the "Nothing" inside the MVar for the actual number we found. This also immediately acts as a way to tell all threads the answer has been found
           putMVar resultMVar (Just number)
 
+          writeIORef stopFlag True
           enqueue queue (0, 0)
 
 --data, types, newQueue and enqueue like in the lecture slides
